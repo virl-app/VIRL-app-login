@@ -408,6 +408,11 @@ export function trendPipelineStale({
   segmentTierDown = false, segmentThin = false,
   segmentExpected = null, segmentProductive = null,
   segmentBarren = [], segmentBarrenCount = 0,
+  // [JSON-RETRY] Newest error trends-refresh recorded ({ message, platform,
+  // segment, stage, at }) or null. When present it REPLACES the generic
+  // "most likely causes" guidance for any research-side alert: the cron knows
+  // what broke, so the email says that rather than guessing.
+  lastRefreshError = null,
 }) {
   const lagging = Array.isArray(laggingPlatforms) ? laggingPlatforms : [];
   const dark = Array.isArray(darkPlatforms) ? darkPlatforms : [];
@@ -420,6 +425,18 @@ export function trendPipelineStale({
   // industry's. It therefore never claims the headline while an actual dark
   // pipeline is in play, and it never uses outage language.
   const segmentOnly = segmentDegraded && !observedStale && !legacyStale;
+  // Only the observed ingest is in trouble — a trends-refresh error is not
+  // its cause, so the ingest guidance stays.
+  const ingestOnly = observedStale && !observedDormant && !legacyStale && !segmentDegraded;
+  const refreshErr = (!ingestOnly && lastRefreshError && lastRefreshError.message) ? lastRefreshError : null;
+  const refreshErrWhere = refreshErr
+    ? [refreshErr.platform, refreshErr.segment || (refreshErr.platform ? "global" : null)].filter(Boolean).join("/")
+    : "";
+  const refreshErrWhen = refreshErr && refreshErr.at && !Number.isNaN(Date.parse(refreshErr.at))
+    ? new Date(refreshErr.at).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+    : "";
+  const refreshErrMeta = [refreshErrWhere, refreshErr && refreshErr.stage ? `stage: ${refreshErr.stage}` : "", refreshErrWhen]
+    .filter(Boolean).join(", ");
 
   // A partial legacy outage names the platforms, because "LinkedIn stopped"
   // and "everything stopped" need different reactions and the subject line is
@@ -499,7 +516,10 @@ export function trendPipelineStale({
     ${observedDormant
       ? `<p style="margin:0 0 12px">Generation serves weekly research for up to 14 days, and this alert fires at ${legacyThreshold}, so there are roughly four days of runway before creators feel it.</p>`
       : `<p style="margin:0 0 12px">Generation refuses any trend older than 7 days, so the observed threshold is set to warn with roughly two days of runway before creators feel it.</p>`}
-    ${segmentOnly
+    ${refreshErr
+      ? `<p style="margin:0 0 6px"><strong>Last trends-refresh error</strong>${refreshErrMeta ? ` (${esc(refreshErrMeta)})` : ""}:</p>
+         <p style="margin:0;font-family:monospace;font-size:13px;white-space:pre-wrap;word-break:break-word">${esc(refreshErr.message)}</p>`
+      : segmentOnly
       ? `<p style="margin:0">Most likely cause: the research prompt, not the plumbing &mdash; these rows are usually written on schedule and simply come back with an empty items list, and the model states its reason in <code>trends.summary</code>. Read that column for the affected pairs before changing anything.</p>`
       : observedDormant
         ? `<p style="margin:0">Most likely causes: the Perplexity key expired or ran out of credit, the Saturday trends-refresh cron stopped firing, or trends-refresh is erroring before it writes. Check the /api/cron/trends-refresh logs for Saturday 07:00 UTC first.</p>`
@@ -535,7 +555,9 @@ export function trendPipelineStale({
       ? `Per-segment research: ${segmentTierDown ? "no rows written at all" : `${segmentProductive} of ${segmentExpected} pairs produced items`}${barren.length ? ` — empty: ${barren.join(", ")}${segmentBarrenCount > barren.length ? `, +${segmentBarrenCount - barren.length} more` : ""}` : ""}`
       : "",
     "",
-    segmentOnly
+    refreshErr
+      ? `Last trends-refresh error${refreshErrMeta ? ` (${refreshErrMeta})` : ""}: ${refreshErr.message}`
+      : segmentOnly
       ? "These rows are usually written on time and simply come back empty — read trends.summary for the affected pairs, the model states its reason there."
       : observedDormant
         ? "Check the /api/cron/trends-refresh logs for Saturday 07:00 UTC first: an expired Perplexity key, a cron that stopped firing, or an error before the write."

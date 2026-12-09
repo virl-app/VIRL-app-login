@@ -126,6 +126,37 @@ async function newestTimestamp(table, column) {
   }
 }
 
+// [JSON-RETRY] The newest error trends-refresh recorded (migration 033), so
+// the alert can quote what actually broke instead of listing likely causes.
+// Bounded to the serving window: an error older than any row still being
+// served says nothing about why research is stale now. Best-effort like every
+// probe here — a missing table (migration not yet run) reads as "none" and the
+// email falls back to its generic guidance.
+async function lastRefreshError(now) {
+  try {
+    const since = new Date(now - LEGACY_TREND_FRESHNESS_DAYS * DAY_MS).toISOString();
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/trends_refresh_errors?select=platform,segment,stage,error,created_at` +
+        `&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=1`,
+      { headers: SUPABASE_HEADERS },
+    );
+    if (!res.ok) return null;
+    const rows = await res.json();
+    const r = Array.isArray(rows) ? rows[0] : null;
+    if (!r || typeof r.error !== "string" || !r.error) return null;
+    return {
+      message:  r.error,
+      platform: typeof r.platform === "string" ? r.platform : null,
+      segment:  typeof r.segment === "string" ? r.segment : null,
+      stage:    typeof r.stage === "string" ? r.stage : null,
+      at:       typeof r.created_at === "string" ? r.created_at : null,
+    };
+  } catch (e) {
+    console.error("[cron/trend-health] could not read trends_refresh_errors", e && e.message);
+    return null;
+  }
+}
+
 // [TREND-HEALTH] Per-platform freshness for the weekly research.
 //
 // A global `max(fetched_at)` is the wrong question for a multi-platform table
@@ -432,8 +463,11 @@ export default async function handler(req, res) {
   // that stays broken re-alerts every day. That is intentional: a single
   // ignorable email is how the last outage lasted eight days.
   let emailed = false;
+  let refreshError = null;
   if ((observedStale || legacyStale || segmentDegraded) && adminUserId) {
+    refreshError = await lastRefreshError(now);
     const tpl = trendPipelineStale({
+      lastRefreshError:  refreshError,
       observedAge, legacyAge, observedStale, legacyStale, bothDark,
       observedDormant:   OBSERVED_TIER_DORMANT,
       partialDark, darkPlatforms, segmentCover,
@@ -481,6 +515,7 @@ export default async function handler(req, res) {
     segmentProductive: segmentReadable ? segments.productive  : null,
     segmentBarren:     segmentReadable ? segments.barren      : [],
     adminLookupFailed,
+    lastRefreshError: refreshError,
     emailed,
   });
 }

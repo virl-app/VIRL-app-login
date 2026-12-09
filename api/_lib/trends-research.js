@@ -478,8 +478,45 @@ export function buildTrendsPrompt(platform, opts) {
 // cron path calls without opts (global trends). The inline path passes
 // niche from params.niche and excludeTrends from the user's recent plan
 // history.
+//
+// The inline path keeps this null-on-failure contract and makes exactly one
+// call — a generation is waiting on it. The weekly cron uses
+// researchTrendsDetailed below, which can retry and says WHY it failed.
 export async function researchTrends(platform, opts) {
-  const prompt = buildTrendsPrompt(platform, opts);
+  const r = await researchTrendsDetailed(platform, opts);
+  return r.ok ? r.data : null;
+}
+
+// [JSON-RETRY] A parse failure used to cost the whole (platform, segment) row
+// for the week: researchTrends logged "could not parse JSON" with no raw text,
+// returned null, and the staleness email later guessed at causes. sonar-pro
+// at search_context_size "high" occasionally wraps the JSON in prose or runs
+// out of tokens mid-object; a second ask almost always comes back clean.
+//
+// opts.jsonRetries — extra attempts, ONLY on a JSON parse failure (default 0).
+//   Each retry re-sends the same research prompt with an explicit "return only
+//   valid JSON" instruction appended. A null from callPerplexity (no key,
+//   network, non-2xx after its own 429 backoff) is NOT retried here: that is
+//   not a formatting problem and re-asking would only double the load on an
+//   already-unhappy API.
+//
+// Returns { ok: true, data: { summary, items, sources }, attempts }
+//      or { ok: false, error: string, raw: string|null, attempts }.
+// On final parse failure the raw response is logged (capped), so the next
+// person to read the logs sees what the model actually said.
+const RAW_LOG_CAP = 8000;
+const JSON_RETRY_INSTRUCTION = [
+  "",
+  "IMPORTANT — FORMAT: your previous answer to this request could not be parsed as JSON.",
+  "Return ONLY a single valid JSON object matching the schema above.",
+  "No markdown, no code fences, no commentary before or after it, no trailing commas.",
+  "Keep it short enough to finish: every string closed, every bracket balanced.",
+].join("\n");
+
+export async function researchTrendsDetailed(platform, opts) {
+  const basePrompt = buildTrendsPrompt(platform, opts);
+  const jsonRetries = Math.max(0, Math.min(5, (opts && opts.jsonRetries) | 0));
+  const label = platform + ((opts && opts.niche) ? " / " + opts.niche : "");
   // [SEARCH-CONTROLS] This call was `sonar` with no search options — the
   // cheapest, shallowest configuration available — for the task in this
   // codebase that depends most on search depth. The prompt asks for
@@ -501,21 +538,54 @@ export async function researchTrends(platform, opts) {
   // place in this stack to be economizing.
   // Token budget slightly higher to accommodate 12 items vs the old 7.
   const frame = PLATFORM_TREND_FRAME[platform] || null;
-  const result = await callPerplexity({
-    prompt,
-    model: "sonar-pro",
-    maxTokens: 5000,
-    // Per-frame where a platform's signal genuinely moves on a different
-    // clock; "week" everywhere else.
-    searchRecency: (frame && frame.searchRecency) || "week",
-    searchDomains: EXCLUDED_RECAP_DOMAINS,
-    searchContextSize: "high",
-  });
-  if (!result) return null;
-  const parsed = tryParseJSON(result.text);
+  let result = null;
+  let parsed = null;
+  let attempts = 0;
+  for (let attempt = 0; attempt <= jsonRetries; attempt++) {
+    attempts = attempt + 1;
+    const prompt = attempt === 0 ? basePrompt : basePrompt + "\n" + JSON_RETRY_INSTRUCTION;
+    result = await callPerplexity({
+      prompt,
+      model: "sonar-pro",
+      maxTokens: 5000,
+      // Per-frame where a platform's signal genuinely moves on a different
+      // clock; "week" everywhere else.
+      searchRecency: (frame && frame.searchRecency) || "week",
+      searchDomains: EXCLUDED_RECAP_DOMAINS,
+      searchContextSize: "high",
+    });
+    if (!result) {
+      return {
+        ok: false,
+        error: "Perplexity returned no response (missing key, network error, or non-2xx after backoff — see [perplexity] log lines)",
+        raw: null,
+        attempts,
+      };
+    }
+    parsed = tryParseJSON(result.text);
+    if (parsed) break;
+    if (attempt < jsonRetries) {
+      console.warn(
+        "[trends-research] could not parse JSON for", label,
+        "— retrying with a JSON-only instruction (" + (attempt + 1) + "/" + jsonRetries + ")",
+      );
+    }
+  }
   if (!parsed) {
-    console.error("[trends-research] could not parse JSON for", platform);
-    return null;
+    const raw = (result && typeof result.text === "string") ? result.text : "";
+    console.error(
+      "[trends-research] could not parse JSON for", label,
+      "after", attempts, attempts === 1 ? "attempt" : "attempts",
+      "— raw response (" + raw.length + " chars" + (raw.length > RAW_LOG_CAP ? ", truncated" : "") + "):\n" +
+      raw.slice(0, RAW_LOG_CAP),
+    );
+    return {
+      ok: false,
+      error: "Could not parse JSON from Perplexity after " + attempts + (attempts === 1 ? " attempt" : " attempts") +
+        " (" + raw.length + "-char response" + (raw ? ", begins: " + JSON.stringify(raw.slice(0, 160)) : "") + ")",
+      raw,
+      attempts,
+    };
   }
   // [COST 4] Prefer Perplexity's top-level citations over whatever the
   // model put inside the JSON. Citations come back as raw URLs we can
@@ -526,8 +596,12 @@ export async function researchTrends(platform, opts) {
     ? result.citations
     : (Array.isArray(parsed.sources) ? parsed.sources : []);
   return {
-    summary: typeof parsed.summary === "string" ? parsed.summary : "",
-    items:   Array.isArray(parsed.items)   ? parsed.items   : [],
-    sources,
+    ok: true,
+    attempts,
+    data: {
+      summary: typeof parsed.summary === "string" ? parsed.summary : "",
+      items:   Array.isArray(parsed.items)   ? parsed.items   : [],
+      sources,
+    },
   };
 }

@@ -49,7 +49,7 @@
 // short run that segment volume can never truncate. No `tier` runs everything,
 // so a manual invocation and the existing tests behave as before.
 
-import { researchTrends } from "../_lib/trends-research.js";
+import { researchTrendsDetailed } from "../_lib/trends-research.js";
 import { cronAuthorized } from "../_lib/cron-auth.js";
 
 const SUPABASE_URL         = process.env.SUPABASE_URL;
@@ -70,6 +70,15 @@ const PLATFORMS = ["TikTok","Instagram","Facebook","YouTube","LinkedIn","X","Pin
 // inside the 300s ceiling (27 jobs / 3 x ~17s ~= 155s, plus backoff) without
 // re-creating the burst.
 const REFRESH_CONCURRENCY = 3;
+
+// [JSON-RETRY] Extra attempts for a (platform, segment) job whose answer did
+// not parse as JSON — each re-asks with an explicit JSON-only instruction.
+// Retries only parse failures, never a null/429 from Perplexity. Budget: a
+// retry costs one more ~17s call on one worker; even a bad week with a few
+// retries stays well inside the 300s ceiling at REFRESH_CONCURRENCY 3, and a
+// retried row beats a missing one that falls back to platform-wide research.
+const JSON_RETRIES = 2;
+const RAW_EXCERPT_CAP = 2000;
 
 // [TRENDS-SEGMENT] The nine canonical segment keys, with the human-readable
 // label handed to researchTrends. The label is what lands in the prompt
@@ -165,25 +174,64 @@ async function insertTrend(platform, segment, summary, items, sources) {
   return true;
 }
 
-// One research call → one row. Returns "published" | "errored".
+// [JSON-RETRY] Record a job that failed for good, so the daily staleness email
+// (cron/trend-health.js) can quote the real error instead of guessing at
+// causes. Best-effort: a failure here is logged and swallowed — losing the
+// diagnostic must never be what fails the job. Table: migration 033.
+async function recordError(platform, segment, stage, error, raw) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/trends_refresh_errors`, {
+      method:  "POST",
+      headers: Object.assign({}, SUPABASE_HEADERS, { Prefer: "return=minimal" }),
+      body: JSON.stringify({
+        platform,
+        segment:     segment || null,
+        stage,
+        error:       String(error || "unknown error").slice(0, 1000),
+        raw_excerpt: raw ? String(raw).slice(0, RAW_EXCERPT_CAP) : null,
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      console.error("[cron/trends-refresh] could not record error for", platform, segment || "(global)", res.status, text);
+    }
+  } catch (e) {
+    console.error("[cron/trends-refresh] could not record error for", platform, segment || "(global)", e && e.message);
+  }
+}
+
+// One research call → one row. Returns { outcome: "published" | "errored", error? }.
 //
 // `segment` null runs the original niche-agnostic query; a segment key passes
 // its label through to researchTrends so the search targets that vertical.
 async function refreshOne(platform, segment) {
-  let result;
+  const opts = { jsonRetries: JSON_RETRIES };
+  if (segment) opts.niche = SEGMENT_LABELS[segment];
+  let r;
   try {
-    result = segment
-      ? await researchTrends(platform, { niche: SEGMENT_LABELS[segment] })
-      : await researchTrends(platform);
+    r = await researchTrendsDetailed(platform, opts);
   } catch (e) {
-    console.error("[cron/trends-refresh] research threw for", platform, segment || "(global)", e.message);
-    return "errored";
+    const msg = "research threw: " + ((e && e.message) || String(e));
+    console.error("[cron/trends-refresh]", msg, "for", platform, segment || "(global)");
+    await recordError(platform, segment, "research", msg, null);
+    return { outcome: "errored", error: msg };
   }
-  if (!result) return "errored";
+  if (!r || !r.ok) {
+    const msg = (r && r.error) || "research returned nothing";
+    console.error("[cron/trends-refresh] research failed for", platform, segment || "(global)", "—", msg);
+    await recordError(platform, segment, "research", msg, r && r.raw);
+    return { outcome: "errored", error: msg };
+  }
+  const result = r.data;
   // Always insert a row (even with zero items) so the Algo tab shows the
   // freshness — "we checked, nothing notable" is information too.
   const ok = await insertTrend(platform, segment, result.summary, result.items, result.sources);
-  return ok ? "published" : "errored";
+  if (!ok) {
+    const msg = "insert into public.trends failed (see log line above for status)";
+    await recordError(platform, segment, "insert", msg, null);
+    return { outcome: "errored", error: msg };
+  }
+  return { outcome: "published" };
 }
 
 export default async function handler(req, res) {
@@ -217,6 +265,7 @@ export default async function handler(req, res) {
   let published = 0;
   let errored   = 0;
   const failed  = [];
+  const errors  = [];
 
   // [REFRESH-CONCURRENCY] This loop was sequential, on the reasoning that a
   // weekly job has "no latency budget" and that 27 concurrent Perplexity calls
@@ -259,11 +308,13 @@ export default async function handler(req, res) {
       const i = cursor++;
       if (i >= jobs.length) return;
       const job = jobs[i];
-      const outcome = await refreshOne(job.platform, job.segment);
+      const { outcome, error } = await refreshOne(job.platform, job.segment);
       if (outcome === "published") published++;
       else {
         errored++;
-        failed.push(`${job.platform}/${job.segment || "global"}`);
+        const name = `${job.platform}/${job.segment || "global"}`;
+        failed.push(name);
+        errors.push({ job: name, error });
       }
     }
   }
@@ -283,5 +334,6 @@ export default async function handler(req, res) {
     published,
     errored,
     failed,
+    errors,
   });
 }
