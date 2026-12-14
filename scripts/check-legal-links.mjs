@@ -5,6 +5,10 @@ import { readFileSync } from "node:fs";
 const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 const problems = [];
 
+const emails = readFileSync(new URL("../api/_lib/email-templates.js", import.meta.url), "utf8");
+if (emails.includes("termly.io/policy-viewer")) {
+  problems.push("api/_lib/email-templates.js still links to a Termly-hosted policy; use https://www.govirl.ai/privacy.");
+}
 if (html.includes("termly.io/policy-viewer")) {
   problems.push("index.html still links to a Termly-hosted policy; use https://www.govirl.ai/terms, /privacy or /cookies.");
 }
