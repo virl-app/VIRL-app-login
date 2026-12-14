@@ -142,11 +142,48 @@ async function actionHeard(user, body, profile) {
   return { status: 200, json: { heard, fallback: !heard, migrated } };
 }
 
-async function research(answers, user) {
+// [NO-PERPLEXITY-USER-DATA] The market research below goes to Perplexity,
+// and VIRL's privacy policy promises Perplexity only ever gets niche-level
+// questions: never a name, email address, phone number, social handle,
+// website or link. The "heard" fields are Claude's extraction from the
+// user's own free text, so they can carry any of those. Scrub them before
+// they leave the server. Exported for scripts/check-perplexity-callers.mjs.
+export function scrubForPerplexity(text, names) {
+  let t = String(text || "");
+  t = t.replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, " ");                     // emails (before domains)
+  t = t.replace(/https?:\/\/\S+/gi, " ");                              // URLs
+  t = t.replace(/\b(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|co|io|ai|app|shop|store|biz|us|me|info)\b\S*/gi, " "); // bare domains
+  t = t.replace(/(^|\s)@[\w.]{2,}/g, " ");                               // @handles
+  t = t.replace(/\+?\d[\d\s().-]{7,}\d/g, " ");                          // phone numbers
+  (Array.isArray(names) ? names : []).forEach(function(n) {
+    const v = String(n || "").trim();
+    if (v.length < 3) return;
+    const esc = v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    t = t.replace(new RegExp(esc, "gi"), " ");
+    // Also drop each word of a multi-word name ("Lauren Doty" -> "Lauren", "Doty").
+    v.split(/\s+/).filter(w => w.length >= 3).forEach(function(w) {
+      const ew = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      t = t.replace(new RegExp("\\b" + ew + "\\b", "gi"), " ");
+    });
+  });
+  return t
+    .replace(/[@()\[\]]/g, " ")          // stray handle signs and emptied brackets
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,.;:])/g, "$1")
+    .replace(/(^[\s,—-]+|[\s,—-]+$)/g, "")
+    .trim();
+}
+
+async function research(answers, user, profile) {
   const h = (answers.heard || {});
   const platform = arr(answers.reality && answers.reality.platforms)[0] || "Instagram";
-  const who = [h.identity, (h.items || []).join(", ")].filter(Boolean).join(" — ");
-  const where = h.city ? " in " + h.city : "";
+  const p = profile || {};
+  // Names to strip: the person's name plus any handle values (which are
+  // often a business name) from the profile.
+  const handleVals = Object.values(p.handles && typeof p.handles === "object" ? p.handles : {}).map(v => String(v || "").replace(/^@/, ""));
+  const names = [p.name].concat(handleVals).filter(Boolean);
+  const who = scrubForPerplexity([h.identity, (h.items || []).join(", ")].filter(Boolean).join(" — "), names);
+  const where = h.city ? " in " + scrubForPerplexity(h.city, names) : "";
   const prompt = "I'm building a content strategy for: " + who + where + ".\n"
     + "Answer these with specifics from the last 60 days, each as a finding with its source URL:\n"
     + "1. The top questions people in this niche ask online right now (3 findings).\n"
@@ -162,7 +199,7 @@ async function research(answers, user) {
     .filter(f => f && typeof f.finding === "string" && f.finding.trim())
     .slice(0, 8)
     .map(f => ({ finding: f.finding.trim().slice(0, 400), source_url: typeof f.source_url === "string" ? f.source_url.slice(0, 300) : "", fetched_at: now }));
-  await recordEvent(user.id, "strategist_research", { ok: out.length > 0, findings: out.length });
+  await recordEvent(user.id, "strategist_research", { ok: out.length > 0, findings: out.length, sanitized: true });
   return out;
 }
 
@@ -223,7 +260,7 @@ async function actionBuild(user, body, profile) {
   if (!answers.about || answers.reality.platforms.length === 0) return { status: 400, json: { error: "I need who you are and at least one platform." } };
 
   const started = Date.now();
-  const [findings, playbook] = await Promise.all([research(answers, user), loadPlaybook().catch(() => ({}))]);
+  const [findings, playbook] = await Promise.all([research(answers, user, profile), loadPlaybook().catch(() => ({}))]);
   const fp = answers.voice.sample ? computeVoiceFingerprint(answers.voice.sample) : null;
   const extras = {
     fingerprint:     fp ? formatFingerprintForPrompt(fp) : "",

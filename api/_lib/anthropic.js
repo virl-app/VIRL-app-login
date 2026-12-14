@@ -48,7 +48,10 @@ export const DEFAULT_MODEL = "claude-sonnet-4-6";
 
 // Builds the Messages API request body. Exported so
 // scripts/check-anthropic-params.mjs can assert on it without a network call.
-export function buildRequestBody({ system, prompt, model, maxTokens, temperature, outputSchema, effort, fallbacks }) {
+// [NO-PERPLEXITY-USER-DATA] `tools` passes Anthropic server tools (web search)
+// through unchanged. `messages` overrides the single user turn so a caller can
+// continue a paused server-tool turn (stop_reason "pause_turn").
+export function buildRequestBody({ system, prompt, model, maxTokens, temperature, outputSchema, effort, fallbacks, tools, messages }) {
   const useModel = model || DEFAULT_MODEL;
   const outputConfig = {};
   if (outputSchema) outputConfig.format = { type: "json_schema", schema: outputSchema };
@@ -61,7 +64,8 @@ export function buildRequestBody({ system, prompt, model, maxTokens, temperature
     ...(system ? { system } : {}),
     ...(Object.keys(outputConfig).length ? { output_config: outputConfig } : {}),
     ...(fallbacks ? { fallbacks: "default" } : {}),
-    messages: [{ role: "user", content: prompt }],
+    ...(Array.isArray(tools) && tools.length ? { tools } : {}),
+    messages: Array.isArray(messages) && messages.length ? messages : [{ role: "user", content: prompt }],
   };
 }
 
@@ -109,6 +113,85 @@ export async function callClaude(opts) {
     stopReason: body.stop_reason || null,
     usage:      body.usage || null,
     model:      body.model || requestBody.model,
+  };
+}
+
+// [NO-PERPLEXITY-USER-DATA] Claude with Anthropic server tools (web search).
+// Used by _lib/handle-research.js so per-user research (social handles,
+// business website) goes to Anthropic, the processor the privacy policy
+// already names for profile analysis, and never to Perplexity.
+//
+// Differences from callClaude:
+//   - Follows stop_reason "pause_turn" (the API pausing a long server-tool
+//     turn) by sending the paused assistant content back, up to
+//     MAX_CONTINUATIONS times.
+//   - Returns only the text written AFTER the last server-tool block, so a
+//     preamble like "I'll search for their profiles" never leaks into the
+//     answer the caller parses.
+//   - Reports how many web searches were billed (usage.server_tool_use).
+//
+// Same fail-open contract: null on a missing key, network error, non-2xx,
+// or no final text.
+const MAX_CONTINUATIONS = 3;
+
+export function finalTextAfterTools(content) {
+  if (!Array.isArray(content)) return "";
+  let lastTool = -1;
+  content.forEach(function(b, i) { if (b && b.type !== "text") lastTool = i; });
+  return content.slice(lastTool + 1)
+    .filter(b => b && b.type === "text" && typeof b.text === "string")
+    .map(b => b.text)
+    .join("")
+    .trim();
+}
+
+export async function callClaudeWithServerTools(opts) {
+  const { prompt, tools } = opts || {};
+  if (!ANTHROPIC_API_KEY) return null;
+  if (!prompt || typeof prompt !== "string") return null;
+  if (!Array.isArray(tools) || !tools.length) return null;
+
+  const headers = {
+    "x-api-key":         ANTHROPIC_API_KEY,
+    "anthropic-version": API_VERSION,
+    "Content-Type":      "application/json",
+  };
+
+  const messages = [{ role: "user", content: prompt }];
+  let searches = 0;
+  let lastBody = null;
+  for (let turn = 0; turn <= MAX_CONTINUATIONS; turn++) {
+    const requestBody = buildRequestBody({ ...opts, messages });
+    let res;
+    try {
+      res = await fetch(ENDPOINT, { method: "POST", headers, body: JSON.stringify(requestBody) });
+    } catch (e) {
+      console.error("[anthropic] server-tool fetch threw", e.message);
+      return null;
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      console.error("[anthropic] server-tool error", res.status, errText.slice(0, 400));
+      return null;
+    }
+    let body;
+    try { body = await res.json(); } catch (e) { return null; }
+    lastBody = body;
+    const used = body && body.usage && body.usage.server_tool_use;
+    if (used && typeof used.web_search_requests === "number") searches += used.web_search_requests;
+    if (body.stop_reason !== "pause_turn") break;
+    // Resume the paused turn: send the assistant content back unchanged.
+    messages.push({ role: "assistant", content: body.content });
+  }
+  if (!lastBody) return null;
+  const text = finalTextAfterTools(lastBody.content);
+  if (!text) return null;
+  return {
+    text,
+    stopReason: lastBody.stop_reason || null,
+    usage:      lastBody.usage || null,
+    model:      lastBody.model || opts.model || DEFAULT_MODEL,
+    searches,
   };
 }
 

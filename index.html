@@ -214,7 +214,7 @@ async function saveProfileToSupabase(profile, userId) {
       console.error("[VIRL] Profile save failed:", error);
       return { ok: false, error: error.message || String(error) };
     }
-    // [HANDLE-RESEARCH-PREWARM] Kick off Perplexity research now so the
+    // [HANDLE-RESEARCH-PREWARM] Kick off handle research (Claude + web search) now so the
     // first plan generation doesn't pay the ~3s round-trip. Fire-and-
     // forget — the server uses fetchHandleResearch's cache so a
     // duplicate fire is a zero-cost no-op, and any failure on this side
@@ -240,7 +240,20 @@ async function saveProfileToSupabase(profile, userId) {
             "Content-Type":  "application/json",
             "Authorization": "Bearer " + token,
           },
-        }).catch(function(){ /* never block the save flow on prewarm */ });
+        })
+          .then(function(r){ return r.ok ? r.json() : null; })
+          .then(function(j){
+            // [NO-PERPLEXITY-USER-DATA] Public-post excerpts come back only
+            // from a fresh research run and are never stored server-side.
+            // Hold them in memory for this session so the profile's "keep
+            // as voice sample" card can offer them; kept ones become the
+            // creator's own voice samples.
+            if (j && Array.isArray(j.postExcerpts) && j.postExcerpts.length) {
+              window.__virlSessionExcerpts = j.postExcerpts;
+              try { window.dispatchEvent(new Event("virl:session-excerpts")); } catch(e){}
+            }
+          })
+          .catch(function(){ /* never block the save flow on prewarm */ });
       }
     }
     return { ok: true };
@@ -1533,15 +1546,20 @@ function FirstPlanCelebration({onDismiss}) {
 // research) as voice samples. Keeping one appends it to the profile's
 // voiceSamples — converting passive research into authored-grade ground
 // truth with one tap.
+// [NO-PERPLEXITY-USER-DATA] Excerpts are session-only: they arrive in the
+// profile-research-prewarm response after a fresh research run and live in
+// window.__virlSessionExcerpts until the tab closes. Nothing is fetched from
+// storage, because VIRL no longer stores public-post text.
+function sessionExcerpts() {
+  var list = (typeof window !== "undefined" && Array.isArray(window.__virlSessionExcerpts)) ? window.__virlSessionExcerpts : [];
+  return list.filter(function(s){ return typeof s === "string" && s.trim().length > 20; }).slice(0, 6);
+}
 function VoiceExcerptSuggestions({voiceSamples, onKeep}) {
-  const [excerpts,setExcerpts] = useState(null);
+  const [excerpts,setExcerpts] = useState(sessionExcerpts);
   useEffect(function(){
-    var token = window.__virlUserToken;
-    if (!token) { setExcerpts([]); return; }
-    fetch("/api/voice-excerpts", { headers: { Authorization: "Bearer " + token } })
-      .then(function(r){ return r.ok ? r.json() : { excerpts: [] }; })
-      .then(function(j){ setExcerpts((j && j.excerpts) || []); })
-      .catch(function(){ setExcerpts([]); });
+    function refresh(){ setExcerpts(sessionExcerpts()); }
+    window.addEventListener("virl:session-excerpts", refresh);
+    return function(){ window.removeEventListener("virl:session-excerpts", refresh); };
   },[]);
   if (!excerpts || !excerpts.length) return null;
   var kept = new Set((voiceSamples||[]).map(function(v){ return String(v||"").trim(); }));
@@ -1551,7 +1569,7 @@ function VoiceExcerptSuggestions({voiceSamples, onKeep}) {
     <div style={{marginBottom:16,border:"1px solid "+B.border,borderRadius:12,background:B.bg,padding:"12px 14px"}}>
       <div style={{fontFamily:"'Jost',sans-serif",fontSize:12,fontWeight:600,color:B.navy,marginBottom:4}}>From your public posts</div>
       <div style={{fontFamily:"'Jost',sans-serif",fontSize:11,fontWeight:300,color:B.sub,lineHeight:1.5,marginBottom:10}}>
-        VIRL found these on your accounts. Keep the ones that sound like you — each one sharpens every future generation.
+        VIRL found these on your accounts. Keep the ones that sound like you — each one sharpens every future generation. Ones you don't keep aren't saved.
       </div>
       {candidates.map(function(e,i){ return (
         <div key={"vx-"+i} style={{display:"flex",gap:8,alignItems:"flex-start",marginBottom:8}}>
@@ -14768,7 +14786,7 @@ return (
                   placeholder="e.g. your newest listing, a product page, an event"
                   style={{width:"100%",background:B.bg,border:"1px solid "+B.border,borderRadius:10,color:B.ink,fontSize:13,fontWeight:300,padding:"10px 14px"}}/>
                 <div style={{fontFamily:"'Jost',sans-serif",fontSize:10.5,fontWeight:300,color:B.muted,marginTop:6}}>
-                  {"I read the page and build 2\u20134 of this week's posts around it. If the page can't be read, the plan still generates \u2014 add key details in the box above instead."}
+                  {"I read the page and build 2\u20134 of this week's posts around it. If the page can't be read (some sites, like Zillow, block it), the plan still generates \u2014 add key details in the box above instead."}
                 </div>
               </div>
               {/* [LIGHT-WEEK] Opt-in small week. Framed as a strategy
