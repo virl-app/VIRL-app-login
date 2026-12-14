@@ -1,6 +1,6 @@
 // [HANDLE-RESEARCH-PREWARM] Endpoint the client fires from
 // saveProfileToSupabase the moment a profile save with handles succeeds,
-// so the Perplexity research call happens BEFORE the user's first plan
+// so the handle research call (Claude + web search) happens BEFORE the user's first plan
 // generation instead of adding ~3s of latency to it. Idempotent against
 // fetchHandleResearch's cache — repeated calls with unchanged handles
 // are zero-cost no-ops.
@@ -234,8 +234,12 @@ export default async function handler(req, res) {
   // what the fact-check removed. It is deliberately shown even when
   // nothing was removed — "checked, nothing pulled" is the reassurance a
   // creator who has been burned by a wrong brief actually wants.
+  // [NO-PERPLEXITY-USER-DATA] postExcerpts are this request's verbatim public
+  // captions, returned for the profile's "keep as voice sample" card and never
+  // stored server-side. Empty on a cache hit, since excerpts are not cached.
   return res.status(200).json({
     refreshed:        !!research,
+    postExcerpts:     research && Array.isArray(research.postExcerpts) ? research.postExcerpts.slice(0, 8) : [],
     reason:           research ? "ok" : "no_research",
     researchText:     research ? research.researchText : null,
     verification:     research ? (research.verification || null) : null,

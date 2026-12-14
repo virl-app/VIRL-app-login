@@ -1535,8 +1535,10 @@ export default async function handler(req, res) {
       if (research) {
         // researchText is the descriptive paragraph that prompts.js injects
         // as "Observed posting pattern: ..." — same shape it's always been.
-        // postExcerpts is verbatim caption text from the user's actual
-        // indexed posts, used as additional voice-drift reference.
+        // postExcerpts is verbatim caption text from the user's public
+        // posts, used as additional voice-drift reference. [NO-PERPLEXITY-
+        // USER-DATA] Present only when this call ran fresh research; excerpts
+        // are never cached, so a cache hit leaves this empty.
         profile.handleResearch     = research.researchText;
         profile.handlePostExcerpts = research.postExcerpts || [];
       }

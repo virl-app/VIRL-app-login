@@ -39,3 +39,5 @@ jobs:
         run: npm run check:strategy
       - name: Founder Circle stays closed to new buyers after Oct 31, 2026
         run: npm run check:founder
+      - name: handles, websites, links and names never reach Perplexity
+        run: npm run check:perplexity

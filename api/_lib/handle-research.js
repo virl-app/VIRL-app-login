@@ -1,4 +1,15 @@
-// [HANDLE-RESEARCH] Per-user Perplexity research on the creator's actual
+// [NO-PERPLEXITY-USER-DATA] v8: this research now runs on Claude with
+// Anthropic's web search tool, not Perplexity. VIRL's privacy policy promises
+// that Perplexity never receives a user's social handles or website; Anthropic
+// is the processor the policy names for profile analysis. Raw post excerpts
+// are no longer cached: they are returned to the caller for the current
+// session only (prompt context, and the profile's "keep as voice sample"
+// card), and creator_handle_research stores the verified summary alone.
+// Excerpts a creator chooses to keep become voice_samples, which are their
+// own content. scripts/check-perplexity-callers.mjs fails the build if this
+// file (or any per-user path) imports the Perplexity helper again.
+//
+// [HANDLE-RESEARCH] Per-user research on the creator's actual
 // social presence — what topics they post about, their voice/tone, visual
 // signatures, AND verbatim caption excerpts from their indexed posts.
 // Threaded into the system prompt as additional creator context so
@@ -18,7 +29,8 @@
 //     excerpts as a separate corpus.
 
 import crypto from "node:crypto";
-import { callPerplexity } from "./perplexity.js";
+import { callClaudeWithServerTools } from "./anthropic.js";
+import { MODEL_SONNET } from "./prompts.js";
 import { fetchPageText } from "./page-fetch.js";
 import { verifyResearch } from "./research-verify.js";
 
@@ -68,7 +80,55 @@ const NEGATIVE_TTL_MS = 6 * 60 * 60 * 1000;
 // row written under v6 — any of which may carry an unverified false
 // identity — is re-fetched and re-checked on next use rather than
 // waiting out a 30-day TTL.
-const PROMPT_VERSION = "v7";
+// [NO-PERPLEXITY-USER-DATA] v8: research moved from Perplexity to Claude with
+// web search, and post excerpts stopped being cached. Bumped so every row
+// written by Perplexity re-runs on Claude at its next use.
+const PROMPT_VERSION = "v8";
+
+// [NO-PERPLEXITY-USER-DATA] Anthropic web search tool. The basic version
+// (no dynamic filtering) keeps the call a plain search-and-answer turn.
+// allowed_domains confines searches to the platforms the creator listed plus
+// their own website, so research can't wander into a same-name lookalike's
+// press coverage. max_uses bounds cost: about $10 per 1,000 searches plus
+// tokens, on a 30-day cache.
+const WEB_SEARCH_TOOL_TYPE = "web_search_20250305";
+const WEB_SEARCH_MAX_USES  = 6;
+const RESEARCH_MODEL       = MODEL_SONNET;
+
+const PLATFORM_DOMAINS = {
+  tiktok:    "tiktok.com",
+  instagram: "instagram.com",
+  youtube:   "youtube.com",
+  linkedin:  "linkedin.com",
+  facebook:  "facebook.com",
+  x:         "x.com",
+  twitter:   "x.com",
+  pinterest: "pinterest.com",
+};
+
+// Domains the web search may read for this creator: one per platform they
+// listed a handle for, plus their business website's host. Exported for
+// scripts/check-perplexity-callers.mjs.
+export function researchDomains(handles, businessWebsite) {
+  const out = new Set();
+  const h = (handles && typeof handles === "object") ? handles : {};
+  Object.keys(h).forEach(function(k) {
+    if (!h[k]) return;
+    const d = PLATFORM_DOMAINS[String(k).toLowerCase()];
+    if (d) out.add(d);
+    // A stored full URL carries its own host (e.g. a facebook share link).
+    const v = String(h[k]);
+    if (/^https?:\/\//i.test(v)) {
+      try { out.add(new URL(v).hostname.replace(/^www\./, "").toLowerCase()); } catch (e) {}
+    }
+  });
+  const site = (businessWebsite && typeof businessWebsite === "string") ? businessWebsite.trim() : "";
+  if (site) {
+    try { out.add(new URL(/^https?:\/\//i.test(site) ? site : "https://" + site).hostname.replace(/^www\./, "").toLowerCase()); }
+    catch (e) {}
+  }
+  return Array.from(out);
+}
 
 // [HANDLE-URLS] Defensive cleanup of a stored handle value. The client
 // normalizes on blur + save (index.html#normalizeSocialInput), but legacy
@@ -184,7 +244,9 @@ async function writeCache(userId, research_text, post_excerpts, handles_hash, ve
   const base = {
     user_id:       userId,
     research_text,
-    post_excerpts: Array.isArray(post_excerpts) ? post_excerpts : [],
+    // [NO-PERPLEXITY-USER-DATA] Raw post excerpts are never stored. The
+    // parameter stays so call sites read naturally; it is ignored.
+    post_excerpts: [],
     handles_hash,
     fetched_at:    new Date().toISOString(),
   };
@@ -210,7 +272,7 @@ async function writeCache(userId, research_text, post_excerpts, handles_hash, ve
   } catch (e) { /* non-fatal */ }
 }
 
-// Builds the Perplexity prompt. Asks for two things in one call:
+// Builds the research prompt. Asks for two things in one call:
 //   1. A tight descriptive paragraph (same as before) — fed to the LLM as
 //      creator context.
 //   2. Up to 5 verbatim caption excerpts from indexed posts — fed to voice-
@@ -306,7 +368,7 @@ function buildResearchPrompt(handles, inspiration, businessWebsite, websiteText,
     ...(groundTruthLines.length ? ["", groundTruthLines.join("\n\n")] : []),
     "",
     handleList
-      ? "Profiles to research (open each URL directly and research THAT exact account — do NOT search by name or handle text, which risks pulling a different person with the same name. If a URL is unreachable, has no indexable posts, or clearly belongs to a different person or business than the other profiles suggest, say so plainly for that platform instead of substituting a lookalike account):\n" + handleList
+      ? "Profiles to research (use web search to look up each URL and research THAT exact account — search for the URL or exact handle, never by the person's name alone, which risks pulling a different person with the same name. If a URL is unreachable, has no indexable posts, or clearly belongs to a different person or business than the other profiles suggest, say so plainly for that platform instead of substituting a lookalike account):\n" + handleList
       : "Handles: (none provided)",
     ...(inspirationLine ? ["", inspirationLine] : []),
     ...(businessLine    ? ["", businessLine]    : []),
@@ -354,7 +416,7 @@ function buildResearchPrompt(handles, inspiration, businessWebsite, websiteText,
   ].join("\n");
 }
 
-// Splits the Perplexity response into the descriptive paragraph and the
+// Splits the research response into the descriptive paragraph and the
 // excerpt list. Robust to: the section being missing, the model paraphrasing
 // the header ("Post excerpts:" / "Excerpts:"), inconsistent bullet glyphs,
 // or the model returning NONE. Returns { description, excerpts }.
@@ -429,7 +491,7 @@ export async function fetchHandleResearch(userId, handles, inspiration, business
   const hasHandle  = Object.keys(safeHandles).some(k => safeHandles[k]);
   const hasWebsite = !!(businessWebsite && typeof businessWebsite === "string" && businessWebsite.trim());
   // [BUSINESS-WEBSITE] If neither handles nor a website is present
-  // there's literally nothing for Perplexity to read — skip. With
+  // there's literally nothing to research — skip. With
   // either signal, proceed: a creator with only a website (no public
   // social handles yet) still gets brand-grounded research.
   if (!hasHandle && !hasWebsite) return null;
@@ -445,13 +507,15 @@ export async function fetchHandleResearch(userId, handles, inspiration, business
     const ageMs = Date.now() - Date.parse(cached.fetched_at || 0);
     // [NEGATIVE-TTL] Negative rows (empty research_text) get the short
     // TTL: within it, surface null so callers skip the block; past it,
-    // fall through to a fresh Perplexity attempt.
+    // fall through to a fresh research attempt.
     const ttl = cached.research_text ? TTL_MS : NEGATIVE_TTL_MS;
     if (Number.isFinite(ageMs) && ageMs < ttl) {
       if (!cached.research_text) return null;
       return {
         researchText: cached.research_text,
-        postExcerpts: Array.isArray(cached.post_excerpts) ? cached.post_excerpts : [],
+        // [NO-PERPLEXITY-USER-DATA] Excerpts are never cached, so a cache
+        // hit has none. Legacy rows that still hold some are ignored.
+        postExcerpts: [],
         // [RESEARCH-VERIFY] Replay the stored verification summary on a
         // cache hit so the Profile panel shows the same "what VIRL threw
         // out" note on every visit, not just the visit that happened to
@@ -475,24 +539,21 @@ export async function fetchHandleResearch(userId, handles, inspiration, business
     : null;
 
   // Cache miss / stale / inputs changed → re-fetch. Bump the token
-  // budget when the website is included since Perplexity needs room
+  // budget when the website is included since the model needs room
   // to surface offerings + voice signals in the same paragraph.
   // [RESEARCH-V2] Budgets raised for the three added dimensions + up to
   // 8 excerpts (was 5).
   const prompt    = buildResearchPrompt(safeHandles, inspiration, businessWebsite, websiteText, corrections);
-  const maxTokens = hasWebsite ? 1700 : 1400;
-  let result = await attemptResearch(prompt, "sonar", maxTokens);
-  // [SONAR-PRO-FALLBACK] Base `sonar` search sometimes can't ground on
-  // accounts that ARE public but thin on generic-search signal (a real
-  // creator, correctly-linked profile, still comes back empty). Before
-  // accepting defeat and negative-caching for NEGATIVE_TTL_MS, retry once
-  // with `sonar-pro` — a deeper, more expensive search pass more likely to
-  // actually resolve the linked URLs rather than bail. Only spent on the
-  // failure path (cache hits and first-try successes never reach here),
-  // so the extra cost is bounded to once per user per handle-set change.
-  if (!result) {
-    result = await attemptResearch(prompt, "sonar-pro", maxTokens);
-  }
+  // [NO-PERPLEXITY-USER-DATA] Room for the brief plus up to 8 excerpts after
+  // the search turns.
+  const maxTokens = hasWebsite ? 2500 : 2200;
+  // [NO-PERPLEXITY-USER-DATA] One Claude + web search attempt, and one
+  // retry on failure (a transient API error or an over-cautious
+  // NO_USEFUL_RESEARCH). Bounded to once per user per input change, since
+  // cache hits never reach here.
+  const domains = researchDomains(safeHandles, businessWebsite);
+  let result = await attemptResearch(prompt, maxTokens, domains);
+  if (!result) result = await attemptResearch(prompt, maxTokens, domains);
   if (!result) {
     // Cache the negative result with the current hash so we don't fire
     // again until inputs change or the TTL expires.
@@ -538,9 +599,11 @@ export async function fetchHandleResearch(userId, handles, inspiration, business
     return null;
   }
 
-  writeCache(userId, audited.text, audited.excerpts, currentHash, audited.verification).catch(() => {});
+  writeCache(userId, audited.text, [], currentHash, audited.verification).catch(() => {});
   return {
     researchText: audited.text,
+    // [NO-PERPLEXITY-USER-DATA] Session only: returned to this caller,
+    // never written to the cache.
     postExcerpts: audited.excerpts,
     verification: audited.verification,
   };
@@ -560,11 +623,18 @@ function describeHandles(handles) {
     .join("\n");
 }
 
-// One Perplexity attempt + parse. Returns null on any failure (API error,
-// NO_USEFUL_RESEARCH, or an unparseable/empty reply) so the caller can
-// decide whether to retry with a stronger model or give up.
-async function attemptResearch(prompt, model, maxTokens) {
-  const out = await callPerplexity({ prompt, model, maxTokens });
+// One Claude + web search attempt + parse. Returns null on any failure (API
+// error, NO_USEFUL_RESEARCH, or an unparseable/empty reply) so the caller can
+// decide whether to retry or give up.
+async function attemptResearch(prompt, maxTokens, domains) {
+  const tool = { type: WEB_SEARCH_TOOL_TYPE, name: "web_search", max_uses: WEB_SEARCH_MAX_USES };
+  if (Array.isArray(domains) && domains.length) tool.allowed_domains = domains;
+  const out = await callClaudeWithServerTools({
+    prompt,
+    model:     RESEARCH_MODEL,
+    maxTokens,
+    tools:     [tool],
+  });
   if (!out || typeof out.text !== "string") return null;
   const rawText = out.text.trim();
   if (!rawText || rawText === "NO_USEFUL_RESEARCH") return null;
