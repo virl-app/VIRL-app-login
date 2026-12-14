@@ -37,3 +37,5 @@ jobs:
         run: npm run check:trendsource
       - name: strategist build, interpreter and plan hand-off hold together
         run: npm run check:strategy
+      - name: Founder Circle stays closed to new buyers after Oct 31, 2026
+        run: npm run check:founder

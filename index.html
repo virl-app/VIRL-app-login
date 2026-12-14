@@ -832,6 +832,13 @@ function downloadPlanICS(cards) {
 // references throughout this file.
 const FOUNDING_CAP = 50;
 
+// [FC-CLOSE] Founder Circle enrollment ended at the end of Oct 31, 2026
+// (US Central). Mirrors FOUNDER_CIRCLE_CLOSES_AT in api/_lib/founder-circle.js,
+// which is the authoritative gate. Checked client-side too so the offer never
+// flashes while /api/founder-count loads or if that request fails.
+const FOUNDER_CIRCLE_CLOSES_AT = Date.parse("2026-11-01T05:00:00Z");
+function founderCircleOpen() { return Date.now() < FOUNDER_CIRCLE_CLOSES_AT; }
+
 // [PRICING 3] Founder Circle Office Hours — last Friday of every month at
 // 8:00 AM CT. First call: Friday, June 26, 2026. Returns a label like
 // "Friday, June 26 at 8:00 AM CT" for the Founder Circle tab.
@@ -8698,7 +8705,7 @@ function GateScreen({onAuth}) {
             var intent = qs.get("intent");
             if (intent === "founder" || intent === "trial") {
               var plan = qs.get("plan") === "monthly" ? "monthly" : "annual";
-              sessionStorage.setItem("virl_signup_fc_intent", JSON.stringify({ intent: intent, plan: plan }));
+              sessionStorage.setItem("virl_signup_intent", JSON.stringify({ intent: intent, plan: plan }));
             }
           } catch(e) {}
           setSignupSuccess(true);
@@ -11410,7 +11417,9 @@ function App() {
   // open — when null, we treat founding as available so a missing migration
   // doesn't silently hide the offer.
   const [foundingCount,setFoundingCount] = useState(null);
-  var foundingAvailable = (foundingCount === null) || (foundingCount < FOUNDING_CAP);
+  // [FC-CLOSE] Closed after Oct 31, 2026 regardless of the count; before
+  // that, unknown (null) still reads as available.
+  var foundingAvailable = founderCircleOpen() && ((foundingCount === null) || (foundingCount < FOUNDING_CAP));
 
   // Public app config (currently just the founder Calendly URL for the
   // feedback widget). Loaded once on mount; missing values resolve to null
@@ -11966,7 +11975,7 @@ function App() {
       // server, not a generic failure — refresh the count + transparently
       // retry on Standard so the user lands on a working checkout instead
       // of staring at an error.
-      if (data.error === "founder_circle_full") {
+      if (data.error === "founder_circle_full" || data.error === "founder_circle_closed") {
         setFoundingCount(FOUNDING_CAP);
         if (tier === "founder_circle") {
           return handleCheckout(planType, "standard");
@@ -11990,9 +11999,9 @@ function App() {
   useEffect(function(){
     if (!session || !session.user) return;
     var raw;
-    try { raw = sessionStorage.getItem("virl_signup_fc_intent"); } catch(e) { return; }
+    try { raw = sessionStorage.getItem("virl_signup_intent"); } catch(e) { return; }
     if (!raw) return;
-    try { sessionStorage.removeItem("virl_signup_fc_intent"); } catch(e) {}
+    try { sessionStorage.removeItem("virl_signup_intent"); } catch(e) {}
     // Already on a paid plan somehow — never push another checkout at them.
     if (isFoundingOrPro) return;
     var parsed = null;
@@ -12284,7 +12293,7 @@ function App() {
     ? "Upgrade anytime — 150 credits/week"
     : daysIntoTrial <= 11
       ? (TRIAL_DAYS - daysIntoTrial) + " days left — don't lose your plans"
-      : "Last chance — claim your Founder Circle spot";
+      : (foundingAvailable ? "Last chance — claim your Founder Circle spot" : "Last chance — keep your plans for $25/mo");
 
   // [RESULTS-OVERHAUL] Cycle-end nudge — "log your results, the week is
   // nearly up". Was Sunday-only ("isSunday"), then moved onto the personal
@@ -13733,7 +13742,9 @@ return (
                 fontFamily:"'Jost',sans-serif",fontSize:12,fontWeight:600,
                 color:B.navy,lineHeight:1.5,textAlign:"center"
               }}>
-                The Founder Circle is full – thank you to the 50 believers.
+                {founderCircleOpen()
+                  ? "The Founder Circle is full – thank you to the 50 believers."
+                  : "The Founder Circle has closed. Thank you to our founding members."}
               </div>
             )}
 

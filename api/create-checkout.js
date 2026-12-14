@@ -17,6 +17,8 @@
 // Returns:
 //   200 { url }                              — Stripe Checkout URL
 //   401 { error: "Sign in required." }       — missing/invalid Bearer token
+//   400 { error: "founder_circle_closed" }   — enrollment ended (deadline or
+//                                              FOUNDER_CIRCLE_CLOSED switch)
 //   400 { error: "founder_circle_full" }     — when the cap is hit
 //   400 { error: "tier_not_eligible" }       — user re-subscribing to a tier
 //                                              they previously held (the
@@ -25,9 +27,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Stripe from "stripe";
+import { FOUNDER_CIRCLE_CAP, isFounderCircleClosed } from "./_lib/founder-circle.js";
 import { claimReferralIfAny, getPendingReferralForReferred, getBankedRewardForReferrer, ensureReferralCoupon, referralMonthCents } from "./_lib/referrals.js";
-
-const FOUNDER_CIRCLE_CAP = 50;
 
 // [PRICING 1] Count of currently-filled founder positions. A row is "filled"
 // if filled_at IS NOT NULL — covers the case where a user later deletes their
@@ -169,6 +170,15 @@ export default async function handler(req, res) {
   // fail closed (return error) if Supabase is unreachable, since silently
   // letting people into a closed tier would be worse than a temporary 503.
   if (tier === "founder_circle") {
+    // [FC-CLOSE] Enrollment ended Oct 31, 2026. Checked first, before any
+    // database call, so a closed tier can never be sold on a lookup blip.
+    if (isFounderCircleClosed()) {
+      console.log("[create-checkout] Founder Circle closed — rejecting founder_circle checkout for", userId);
+      return res.status(400).json({
+        error: "founder_circle_closed",
+        message: "The Founder Circle has closed. Standard pricing applies.",
+      });
+    }
     if (!supabaseUrl || !supabaseKey) {
       console.error("[create-checkout] Supabase not configured — refusing founder_circle checkout");
       return res.status(503).json({
@@ -215,8 +225,9 @@ export default async function handler(req, res) {
       const banked = pendingReferred ? null : await getBankedRewardForReferrer(userId);
       if (pendingReferred || banked) {
         // The free month matches the plan being bought at THIS checkout:
-        // $20 while Founder Circle spots remain (tier carries that), $25
-        // for Standard. Same rule for a banked referrer redemption.
+        // $20 for a Founder Circle checkout (tier carries that), $25 for
+        // Standard. Same rule for a banked referrer redemption. With the
+        // Founder Circle closed, every new checkout is Standard.
         const couponId = await ensureReferralCoupon(stripe, referralMonthCents(tier));
         if (couponId) {
           discounts = [{ coupon: couponId }];
