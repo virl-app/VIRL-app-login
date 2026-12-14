@@ -12,7 +12,7 @@
 // Returns: { filled, remaining, isFull, cap }
 // ─────────────────────────────────────────────────────────────────────────────
 
-const FOUNDER_CIRCLE_CAP = 50;
+import { FOUNDER_CIRCLE_CAP, isFounderCircleClosed } from "./_lib/founder-circle.js";
 
 function setCorsHeaders(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -29,6 +29,19 @@ export default async function handler(req, res) {
   }
   if (req.method !== "GET") {
     return res.status(405).json({ error: "Method not allowed" });
+  }
+
+  // [FC-CLOSE] Once enrollment has ended, report the tier as full and closed
+  // without touching the database. The app's upgrade modal and banners read
+  // `filled`, so they drop the Founder Circle offer from this alone.
+  if (isFounderCircleClosed()) {
+    return res.status(200).json({
+      filled: FOUNDER_CIRCLE_CAP,
+      remaining: 0,
+      isFull: true,
+      closed: true,
+      cap: FOUNDER_CIRCLE_CAP,
+    });
   }
 
   const supabaseUrl = process.env.SUPABASE_URL;
